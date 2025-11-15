@@ -1,635 +1,791 @@
-import localforage from 'localforage';
+import { supabase } from './supabase';
 import { v4 as uuidv4 } from 'uuid';
 
-// Storage keys
-const KEYS = {
-  PARTICIPANTS: 'buildathon_participants',
-  TEAMS: 'buildathon_teams',
-  CHECKINS: 'buildathon_checkins',
-};
+// ==================== PARTICIPANT OPERATIONS ====================
 
-// Initialize data stores
-localforage.config({
-  name: 'buildathon_dashboard',
-  version: 1.0,
-  storeName: 'buildathon_store',
-  description: 'Storage for buildathon participant management'
-});
-
-// Ensure default data structure exists
-async function initializeStorage() {
-  const participants = await localforage.getItem(KEYS.PARTICIPANTS);
-  const teams = await localforage.getItem(KEYS.TEAMS);
-  const checkins = await localforage.getItem(KEYS.CHECKINS);
-
-  if (!participants) await localforage.setItem(KEYS.PARTICIPANTS, []);
-  if (!teams) await localforage.setItem(KEYS.TEAMS, []);
-  if (!checkins) await localforage.setItem(KEYS.CHECKINS, {});
-}
-
-// Participant operations
 async function getAllParticipants() {
-  await initializeStorage();
-  return localforage.getItem(KEYS.PARTICIPANTS);
+  const { data, error } = await supabase
+    .from('participants')
+    .select('*')
+    .order('created_at', { ascending: false });
+  
+  if (error) {
+    console.error('Error fetching participants:', error);
+    throw error;
+  }
+  return data || [];
 }
 
 async function addParticipant(participant) {
-  const participants = await getAllParticipants();
-  
-  // Ensure new participants have proper status flags set
+  // Only include valid database columns - be explicit!
+  // Database uses: name, college (NOT full_name, school)
   const newParticipant = {
-    ...participant,
     id: uuidv4(),
-    createdAt: new Date().toISOString(),
-    // Set proper defaults if not provided (all new participants are seeking by default)
-    seekingTeam: participant.seekingTeam !== undefined ? participant.seekingTeam : true,
-    isTeamLead: participant.isTeamLead === true ? true : false,
-    isTeamMember: participant.isTeamMember === true ? true : false
+    name: participant.full_name || participant.name || '',
+    email: participant.email || '',
+    college: participant.school || participant.college || '',
+    year_of_study: participant.year_of_study || '',
+    experience_level: participant.experience_level || '',
+    theme_preference: participant.theme_preference || '',
+    registration_type: participant.registration_type || 'individual',
+    seeking_team: participant.seeking_team !== undefined ? participant.seeking_team : true,
+    is_team_lead: participant.is_team_lead === true ? true : false,
+    is_team_member: participant.is_team_member === true ? true : false,
+    is_spectator: participant.is_spectator === true ? true : false,
+    team_id: participant.team_id || null,
+    checked_in_at: null,
+    created_at: new Date().toISOString()
   };
   
-  participants.push(newParticipant);
-  await localforage.setItem(KEYS.PARTICIPANTS, participants);
-  return newParticipant;
+  const { data, error } = await supabase
+    .from('participants')
+    .insert([newParticipant])
+    .select()
+    .single();
+  
+  if (error) {
+    console.error('Error adding participant:', error);
+    throw error;
+  }
+  return data;
 }
 
 async function updateParticipant(id, updatedData) {
-  const participants = await getAllParticipants();
-  const index = participants.findIndex(p => p.id === id);
-  
-  if (index === -1) throw new Error(`Participant with ID ${id} not found`);
-  
-  // Handle status flags based on updated data
   let finalData = { ...updatedData };
   
   // Ensure status flags are consistent
-  if (finalData.isTeamLead === true) {
-    // Team leads can't be seeking and can't be regular team members
-    finalData.seekingTeam = false;
-    finalData.isTeamMember = false;
-  } else if (finalData.isTeamMember === true) {
-    // Team members can't be seeking and can't be team leads
-    finalData.seekingTeam = false;
-    finalData.isTeamLead = false;
-  } else if (finalData.seekingTeam === true) {
-    // Seekers can't be team leads or team members
-    finalData.isTeamLead = false;
-    finalData.isTeamMember = false;
+  if (finalData.is_team_lead === true) {
+    finalData.seeking_team = false;
+    finalData.is_team_member = false;
+  } else if (finalData.is_team_member === true) {
+    finalData.seeking_team = false;
+    finalData.is_team_lead = false;
+  } else if (finalData.seeking_team === true) {
+    finalData.is_team_lead = false;
+    finalData.is_team_member = false;
   }
   
-  participants[index] = {
-    ...participants[index],
-    ...finalData,
-    updatedAt: new Date().toISOString(),
-  };
+  const { data, error } = await supabase
+    .from('participants')
+    .update({
+      ...finalData,
+      updated_at: new Date().toISOString()
+    })
+    .eq('id', id)
+    .select()
+    .single();
   
-  await localforage.setItem(KEYS.PARTICIPANTS, participants);
-  return participants[index];
+  if (error) {
+    console.error('Error updating participant:', error);
+    throw error;
+  }
+  return data;
 }
 
 async function deleteParticipant(id) {
-  const participants = await getAllParticipants();
-  const filtered = participants.filter(p => p.id !== id);
+  const { error } = await supabase
+    .from('participants')
+    .delete()
+    .eq('id', id);
   
-  if (filtered.length === participants.length) {
-    throw new Error(`Participant with ID ${id} not found`);
+  if (error) {
+    console.error('Error deleting participant:', error);
+    throw error;
   }
-  
-  await localforage.setItem(KEYS.PARTICIPANTS, filtered);
 }
 
-// Team operations
+// ==================== TEAM OPERATIONS ====================
+
 async function getAllTeams() {
-  await initializeStorage();
-  return localforage.getItem(KEYS.TEAMS);
+  const { data, error } = await supabase
+    .from('teams')
+    .select('*')
+    .order('created_at', { ascending: false });
+  
+  if (error) {
+    console.error('Error fetching teams:', error);
+    throw error;
+  }
+  
+  // Add members array to each team by querying participants
+  if (data && data.length > 0) {
+    const teamsWithMembers = await Promise.all(
+      data.map(async (team) => {
+        const { data: members } = await supabase
+          .from('participants')
+          .select('id')
+          .eq('team_id', team.id);
+        
+        return {
+          ...team,
+          members: members ? members.map(m => m.id) : []
+        };
+      })
+    );
+    return teamsWithMembers;
+  }
+  
+  return data || [];
 }
 
 async function addTeam(team) {
-  const teams = await getAllTeams();
   const newTeam = {
     ...team,
     id: uuidv4(),
-    createdAt: new Date().toISOString(),
-    members: team.members || []
+    created_at: new Date().toISOString()
   };
   
-  teams.push(newTeam);
-  await localforage.setItem(KEYS.TEAMS, teams);
-  return newTeam;
+  const { data, error } = await supabase
+    .from('teams')
+    .insert([newTeam])
+    .select()
+    .single();
+  
+  if (error) {
+    console.error('Error adding team:', error);
+    throw error;
+  }
+  
+  // Return team with members array
+  return {
+    ...data,
+    members: team.members || []
+  };
 }
 
 async function updateTeam(id, updatedData) {
-  const teams = await getAllTeams();
-  const index = teams.findIndex(t => t.id === id);
+  const { data, error } = await supabase
+    .from('teams')
+    .update({
+      ...updatedData,
+      updated_at: new Date().toISOString()
+    })
+    .eq('id', id)
+    .select()
+    .single();
   
-  if (index === -1) throw new Error(`Team with ID ${id} not found`);
+  if (error) {
+    console.error('Error updating team:', error);
+    throw error;
+  }
   
-  teams[index] = {
-    ...teams[index],
-    ...updatedData,
-    updatedAt: new Date().toISOString(),
+  // Fetch members for the updated team
+  const { data: members } = await supabase
+    .from('participants')
+    .select('id')
+    .eq('team_id', id);
+  
+  return {
+    ...data,
+    members: members ? members.map(m => m.id) : []
   };
-  
-  await localforage.setItem(KEYS.TEAMS, teams);
-  return teams[index];
 }
 
 async function deleteTeam(id) {
-  const teams = await getAllTeams();
-  const participants = await getAllParticipants();
+  // Get team members first
+  const { data: participants } = await supabase
+    .from('participants')
+    .select('id')
+    .eq('team_id', id);
   
-  // Find the team to delete
-  const teamToDelete = teams.find(t => t.id === id);
-  if (!teamToDelete) {
-    throw new Error(`Team with ID ${id} not found`);
-  }
-  
-  // Reset all team members to seeking status
-  if (teamToDelete.members && teamToDelete.members.length > 0) {
-    for (const memberId of teamToDelete.members) {
-      const participantIndex = participants.findIndex(p => p.id === memberId);
-      if (participantIndex !== -1) {
-        // Reset participant status
-        participants[participantIndex].seekingTeam = true;
-        participants[participantIndex].teamId = null;
-        
-        // If this was the team lead, reset that status too
-        if (teamToDelete.leaderId === participants[participantIndex].id) {
-          participants[participantIndex].isTeamLead = false;
-        }
-        
-        // Reset team member status
-        participants[participantIndex].isTeamMember = false;
-        participants[participantIndex].updatedAt = new Date().toISOString();
-      }
-    }
+  // Reset participants (set team_id to null, seeking_team to true)
+  if (participants && participants.length > 0) {
+    const { error: updateError } = await supabase
+      .from('participants')
+      .update({
+        team_id: null,
+        seeking_team: true,
+        is_team_lead: false,
+        is_team_member: false,
+        updated_at: new Date().toISOString()
+      })
+      .eq('team_id', id);
     
-    // Save updated participants
-    await localforage.setItem(KEYS.PARTICIPANTS, participants);
+    if (updateError) {
+      console.error('Error resetting team members:', updateError);
+    }
   }
   
-  // Remove the team
-  const filtered = teams.filter(t => t.id !== id);
-  await localforage.setItem(KEYS.TEAMS, filtered);
+  // Delete team
+  const { error } = await supabase
+    .from('teams')
+    .delete()
+    .eq('id', id);
+  
+  if (error) {
+    console.error('Error deleting team:', error);
+    throw error;
+  }
   
   return {
-    deletedTeam: teamToDelete,
-    updatedParticipants: participants
+    deletedTeam: { id },
+    updatedParticipants: participants || []
   };
 }
 
-// Member operations
+// ==================== MEMBER OPERATIONS ====================
+
 async function addMemberToTeam(teamId, participantId) {
-  const teams = await getAllTeams();
-  const participants = await getAllParticipants();
+  // Check if participant is already on another team
+  const { data: participant } = await supabase
+    .from('participants')
+    .select('team_id, name')
+    .eq('id', participantId)
+    .single();
   
-  // Find the team
-  const teamIndex = teams.findIndex(t => t.id === teamId);
-  if (teamIndex === -1) throw new Error(`Team with ID ${teamId} not found`);
-  
-  // Find the participant
-  const participantIndex = participants.findIndex(p => p.id === participantId);
-  if (participantIndex === -1) throw new Error(`Participant with ID ${participantId} not found`);
-  
-  // Initialize members array if it doesn't exist
-  if (!teams[teamIndex].members) {
-    teams[teamIndex].members = [];
-  }
-  
-  // Check if participant is already in team
-  if (teams[teamIndex].members.includes(participantId)) {
-    // Just return success if they're already in the team - silently succeed
-    return {
-      team: teams[teamIndex],
-      participant: participants[participantIndex],
-      status: 'already_in_team'
-    };
-  }
-  
-  // Check if participant is already on another team - only if they have a different teamId
-  if (participants[participantIndex].teamId && 
-      participants[participantIndex].teamId !== teamId &&
-      participants[participantIndex].teamId !== null) {
+  if (participant && participant.team_id && participant.team_id !== teamId) {
+    const { data: currentTeam } = await supabase
+      .from('teams')
+      .select('name')
+      .eq('id', participant.team_id)
+      .single();
     
-    // Get the team name for better error message
-    const currentTeam = teams.find(t => t.id === participants[participantIndex].teamId);
     const teamName = currentTeam ? currentTeam.name : "another team";
-    
-    throw new Error(`Participant ${participants[participantIndex].name} is already on ${teamName}. Please remove them from that team first.`);
+    throw new Error(`Participant ${participant.name} is already on ${teamName}. Please remove them from that team first.`);
   }
   
-  // Determine if this participant is being added as the team lead
-  const isTeamLead = participantId === teams[teamIndex].leaderId;
+  // Check if this participant is the team lead
+  const { data: team } = await supabase
+    .from('teams')
+    .select('leader_id')
+    .eq('id', teamId)
+    .single();
   
-  // Add participant to team
-  teams[teamIndex].members.push(participantId);
-  teams[teamIndex].updatedAt = new Date().toISOString();
+  const isTeamLead = team && team.leader_id === participantId;
   
-  // Update participant status
-  participants[participantIndex].seekingTeam = false;
-  participants[participantIndex].teamId = teamId;
+  // Update participant
+  const { data, error } = await supabase
+    .from('participants')
+    .update({
+      team_id: teamId,
+      seeking_team: false,
+      is_team_lead: isTeamLead,
+      is_team_member: !isTeamLead,
+      updated_at: new Date().toISOString()
+    })
+    .eq('id', participantId)
+    .select()
+    .single();
   
-  // Set the appropriate role flag
-  if (isTeamLead) {
-    participants[participantIndex].isTeamLead = true;
-    participants[participantIndex].isTeamMember = false;
-  } else {
-    participants[participantIndex].isTeamMember = true;
-    participants[participantIndex].isTeamLead = false;
+  if (error) {
+    console.error('Error adding member to team:', error);
+    throw error;
   }
-  
-  participants[participantIndex].updatedAt = new Date().toISOString();
-  
-  // Save changes to both collections
-  await localforage.setItem(KEYS.TEAMS, teams);
-  await localforage.setItem(KEYS.PARTICIPANTS, participants);
   
   return {
-    team: teams[teamIndex],
-    participant: participants[participantIndex]
+    team: team,
+    participant: data
   };
 }
 
 async function removeMemberFromTeam(teamId, participantId) {
-  const teams = await getAllTeams();
-  const participants = await getAllParticipants();
+  // Check if participant is the team lead
+  const { data: team } = await supabase
+    .from('teams')
+    .select('leader_id')
+    .eq('id', teamId)
+    .single();
   
-  // Find the team
-  const teamIndex = teams.findIndex(t => t.id === teamId);
-  if (teamIndex === -1) throw new Error(`Team with ID ${teamId} not found`);
-  if (!teams[teamIndex].members) return; // No members to remove
-  
-  // Check if participant is actually in the team
-  const memberIndex = teams[teamIndex].members.indexOf(participantId);
-  if (memberIndex === -1) throw new Error(`Participant not in team`);
-  
-  // Find the participant
-  const participantIndex = participants.findIndex(p => p.id === participantId);
-  
-  // Adjust this to still log a special message but let team lead be removed if requested directly
-  // This makes the UI consistent but allows us to remove team leads when explicitly needed
-  if (teams[teamIndex].leaderId === participantId) {
-    // Provide a more helpful error message
-    const participant = participants[participantIndex];
+  if (team && team.leader_id === participantId) {
+    const { data: participant } = await supabase
+      .from('participants')
+      .select('name')
+      .eq('id', participantId)
+      .single();
+    
     const participantName = participant ? participant.name : 'Team lead';
     console.warn(`Removing ${participantName} as team lead. Team should assign a new leader.`);
   }
   
-  // Remove participant from team
-  teams[teamIndex].members.splice(memberIndex, 1);
-  teams[teamIndex].updatedAt = new Date().toISOString();
+  // Update participant
+  const { data, error } = await supabase
+    .from('participants')
+    .update({
+      team_id: null,
+      seeking_team: true,
+      is_team_member: false,
+      is_team_lead: false,
+      updated_at: new Date().toISOString()
+    })
+    .eq('id', participantId)
+    .eq('team_id', teamId)
+    .select()
+    .single();
   
-  // Update participant status - mark as seeking team again and clear teamId
-  if (participantIndex !== -1) {
-    participants[participantIndex].seekingTeam = true;        // Set back to seeking a team
-    participants[participantIndex].isTeamMember = false;      // No longer a team member
-    participants[participantIndex].teamId = null;             // Clear team association
-    participants[participantIndex].updatedAt = new Date().toISOString();
+  if (error) {
+    console.error('Error removing member from team:', error);
+    throw error;
   }
   
-  // Save changes to both collections
-  await localforage.setItem(KEYS.TEAMS, teams);
-  await localforage.setItem(KEYS.PARTICIPANTS, participants);
-  
   return {
-    team: teams[teamIndex],
-    participant: participantIndex !== -1 ? participants[participantIndex] : null
+    team: team,
+    participant: data
   };
 }
 
-// Check-in operations
+async function changeTeamLead(teamId, newLeaderId) {
+  // Get the team
+  const { data: team, error: teamError } = await supabase
+    .from('teams')
+    .select('*')
+    .eq('id', teamId)
+    .single();
+  
+  if (teamError) throw teamError;
+  
+  // Get the new leader
+  const { data: newLeader, error: newLeaderError } = await supabase
+    .from('participants')
+    .select('*')
+    .eq('id', newLeaderId)
+    .single();
+  
+  if (newLeaderError) throw newLeaderError;
+  
+  // Check if new leader is on another team
+  if (newLeader.team_id && newLeader.team_id !== teamId) {
+    const { data: currentTeam } = await supabase
+      .from('teams')
+      .select('name')
+      .eq('id', newLeader.team_id)
+      .single();
+    
+    const teamName = currentTeam ? currentTeam.name : "another team";
+    throw new Error(`Participant ${newLeader.name} is already on ${teamName}. Please remove them from that team first.`);
+  }
+  
+  const currentLeaderId = team.leader_id;
+  
+  // Demote previous team lead to team member
+  if (currentLeaderId) {
+    await supabase
+      .from('participants')
+      .update({
+        is_team_lead: false,
+        is_team_member: true,
+        updated_at: new Date().toISOString()
+      })
+      .eq('id', currentLeaderId);
+  }
+  
+  // Promote new team lead
+  await supabase
+    .from('participants')
+    .update({
+      team_id: teamId,
+      seeking_team: false,
+      is_team_lead: true,
+      is_team_member: false,
+      updated_at: new Date().toISOString()
+    })
+    .eq('id', newLeaderId);
+  
+  // Update team
+  const { data: updatedTeam, error: updateError } = await supabase
+    .from('teams')
+    .update({
+      leader_id: newLeaderId,
+      leader_name: newLeader.name,
+      updated_at: new Date().toISOString()
+    })
+    .eq('id', teamId)
+    .select()
+    .single();
+  
+  if (updateError) throw updateError;
+  
+  // Fetch members
+  const { data: members } = await supabase
+    .from('participants')
+    .select('id')
+    .eq('team_id', teamId);
+  
+  return {
+    team: {
+      ...updatedTeam,
+      members: members ? members.map(m => m.id) : []
+    },
+    previousTeamLead: currentLeaderId,
+    newTeamLead: newLeader
+  };
+}
+
+// ==================== CHECK-IN OPERATIONS ====================
+
 async function getCheckins() {
-  await initializeStorage();
-  return localforage.getItem(KEYS.CHECKINS);
+  const { data, error } = await supabase
+    .from('participants')
+    .select('id, checked_in_at')
+    .not('checked_in_at', 'is', null);
+  
+  if (error) {
+    console.error('Error fetching check-ins:', error);
+    throw error;
+  }
+  
+  // Convert to map format { id: timestamp }
+  return data.reduce((acc, p) => {
+    acc[p.id] = p.checked_in_at;
+    return acc;
+  }, {});
 }
 
 async function checkInParticipant(participantId) {
-  const checkins = await getCheckins();
-  const participants = await getAllParticipants();
+  const timestamp = new Date().toISOString();
   
-  const participantExists = participants.some(p => p.id === participantId);
-  if (!participantExists) throw new Error(`Participant with ID ${participantId} not found`);
+  // Update participant
+  const { error: updateError } = await supabase
+    .from('participants')
+    .update({ checked_in_at: timestamp })
+    .eq('id', participantId);
   
-  checkins[participantId] = new Date().toISOString();
-  await localforage.setItem(KEYS.CHECKINS, checkins);
+  if (updateError) {
+    console.error('Error checking in participant:', updateError);
+    throw updateError;
+  }
   
-  return { participantId, timestamp: checkins[participantId] };
+  // Insert check-in record (will fail silently if already exists due to unique constraint)
+  const { data, error } = await supabase
+    .from('check_ins')
+    .insert([{ participant_id: participantId, checked_in_at: timestamp }])
+    .select()
+    .single();
+  
+  // Ignore unique constraint violations
+  if (error && !error.message.includes('duplicate') && !error.message.includes('unique')) {
+    console.error('Error inserting check-in record:', error);
+  }
+  
+  return { participantId, timestamp };
 }
 
 async function removeCheckin(participantId) {
-  const checkins = await getCheckins();
+  // Remove check-in timestamp from participant
+  const { error: updateError } = await supabase
+    .from('participants')
+    .update({ checked_in_at: null })
+    .eq('id', participantId);
   
-  if (!checkins[participantId]) {
-    throw new Error(`Checkin for participant with ID ${participantId} not found`);
+  if (updateError) {
+    console.error('Error removing check-in from participant:', updateError);
+    throw updateError;
   }
   
-  delete checkins[participantId];
-  await localforage.setItem(KEYS.CHECKINS, checkins);
+  // Delete check-in record
+  const { error } = await supabase
+    .from('check_ins')
+    .delete()
+    .eq('participant_id', participantId);
+  
+  if (error) {
+    console.error('Error deleting check-in record:', error);
+    throw error;
+  }
 }
 
-// CSV data import to storage
+// ==================== CSV IMPORT ====================
+
 async function importCSVDataToStorage(data) {
   if (!data || !Array.isArray(data) || data.length === 0) {
     throw new Error('Invalid CSV data');
   }
   
-  // Debug counters
-  let debugStats = {
-    totalRowsProcessed: 0,
-    individuals: 0,
-    teamLeads: 0,
-    declaredAdditionalMembers: 0,
-    actualMembersCreated: 0,
-    missingMemberNames: 0,
-    participants: 0,
-  };
-  
-  // Extract participants and form teams from CSV data
   const participants = [];
   const teams = [];
-  const teamMembersMap = new Map(); // To track team members
+  const emailMap = new Map(); // For last-wins duplicate detection
+  const duplicateReport = {
+    duplicatesFound: [],
+    teamMemberDuplicates: [],
+    totalDuplicates: 0
+  };
+  let teamCount = 0;
   
-  console.log("Starting CSV import with", data.length, "rows...");
+  console.log('Starting CSV import with', data.length, 'rows...');
   
-  // Debug: Print all column names from first row to find the correct field names
-  if (data.length > 0) {
-    console.log("CSV FIELD NAMES:");
-    Object.keys(data[0]).forEach(key => {
-      if (key.toLowerCase().includes('member') || key.toLowerCase().includes('team')) {
-        console.log(`- "${key}"`);
-      }
-    });
-  }
-  
-  data.forEach(row => {
-    if (!row['Full Name'] || row['Full Name'].trim() === '') return;
-    debugStats.totalRowsProcessed++;
-    
-    // Check if it's a team or individual
-    const isTeam = row[' Are you registering as an individual or as a team? '] && 
-                   row[' Are you registering as an individual or as a team? '].includes('team');
-    
-    if (isTeam) {
-      debugStats.teamLeads++;
-      
-      // Create team leader as participant
-      const teamLeader = {
-        id: uuidv4(),
-        name: row['Full Name'],
-        email: row['Email Address (please use your college\'s .edu email)'] || '',
-        college: row['College'] || '',
-        experienceLevel: row['What is your team\'s collective experience with AI? (Select all that apply)'] || '',
-        themePreference: row['Which theme(s) is your team interested in?'] || '',
-        isTeamLead: true,
-        createdAt: new Date().toISOString()
-      };
-      
-      participants.push(teamLeader);
-      debugStats.participants++;
-      
-      // Get current team count to assign sequential team number
-      const teamCount = teams.length + 1;
-      
-      // Create the team with sequential numbering
-      const teamId = uuidv4();
-      const team = {
-        id: teamId,
-        name: `Team ${teamCount}`,
-        leaderId: teamLeader.id,
-        leaderName: row['Full Name'], // Store leader name separately for reference
-        college: row['College'] || '',
-        themePreference: row['Which theme(s) is your team interested in?'] || '',
-        experienceLevel: row['What is your team\'s collective experience with AI? (Select all that apply)'] || '',
-        seekingMembers: row[' Does your team need any additional members?'] && 
-                       row[' Does your team need any additional members?'].includes('Yes'),
-        slotsNeeded: parseInt(row['How many more team members do you want to be matched with?']) || 0,
-        members: [teamLeader.id],
-        createdAt: new Date().toISOString()
-      };
-      
-      teams.push(team);
-      teamMembersMap.set(teamId, [teamLeader.id]);
-      
-      // Count declared additional members
-      const additionalMembersKey = Object.keys(row).find(key => 
-        key.includes("How many additional team members") && 
-        key.includes("not including yourself")
-      ) || ' How many additional team members do you have? (not including yourself) - *Reminder, teams are restricted to 5 members maximum. Make sure you enter the additional members information in the following questions. If you do not, they will not be placed on your team.';
-      
-      const declaredCount = parseInt(row[additionalMembersKey]) || 0;
-      debugStats.declaredAdditionalMembers += declaredCount;
-      
-      // Debug log for this team
-      console.log(`Team lead: ${row['Full Name']}, Declared members: ${declaredCount}`);
-      console.log("ROW KEYS:");
-      Object.keys(row).forEach(key => console.log(`- ${key}: ${row[key]}`));
-      
-      // Track actual members created
-      let actualMembersForTeam = 0;
-      
-      // Create a function to find member keys
-      function findMemberKey(index, type) {
-        // Possible variations of member field names
-        const possiblePatterns = [
-          `Full Name - Additional Team Member ${index}`,
-          `Additional Team Member ${index} - Full Name`,
-          `Full Name Additional Team Member ${index}`,
-          `Team Member ${index} Name`,
-          `Member ${index} Name`,
-          `Additional Member ${index} Name`,
-          `Team Member ${index}`
-        ];
-        
-        if (type === 'email') {
-          possiblePatterns.forEach((pattern, i) => {
-            possiblePatterns[i] = pattern.replace('Name', 'Email').replace('Full Name', 'Email');
-          });
-          
-          possiblePatterns.push(
-            `Email - Additional Team Member ${index}`,
-            `Additional Team Member ${index} - Email`,
-            `Email Additional Team Member ${index}`,
-            `Team Member ${index} Email`
-          );
-        }
-        
-        // Find a key that matches any of the patterns
-        return Object.keys(row).find(key => {
-          return possiblePatterns.some(pattern => 
-            key.toLowerCase().includes(pattern.toLowerCase()) ||
-            key.toLowerCase().includes(`member ${index}`) && 
-            (type === 'name' ? key.toLowerCase().includes('name') : key.toLowerCase().includes('email'))
-          );
+  // PASS 1: Build email map with last occurrence (last-wins)
+  const emailToRowIndex = new Map();
+  data.forEach((row, index) => {
+    const email = row['Email Address (please use your college\'s .edu email)'];
+    if (email && email.trim() !== '') {
+      const emailLower = email.toLowerCase().trim();
+      if (emailToRowIndex.has(emailLower)) {
+        // Record duplicate
+        const firstIndex = emailToRowIndex.get(emailLower);
+        duplicateReport.duplicatesFound.push({
+          email: email,
+          firstName: data[firstIndex]['Full Name'],
+          firstRow: firstIndex + 1,
+          latestName: row['Full Name'],
+          latestRow: index + 1,
+          kept: 'latest'
         });
+        duplicateReport.totalDuplicates++;
       }
-      
-      // Add team members by finding the correct field names
-      for (let i = 1; i <= Math.max(4, declaredCount); i++) {
-        const nameKey = findMemberKey(i, 'name');
-        const emailKey = findMemberKey(i, 'email');
-        
-        const memberName = nameKey ? row[nameKey] : null;
-        const memberEmail = emailKey ? row[emailKey] : null;
-        
-        if (nameKey) {
-          console.log(`Found member ${i} name key: "${nameKey}" with value: "${memberName}"`);
-        } else {
-          console.log(`Couldn't find name key for member ${i}`);
-        }
-        
-        // Check if this slot should have data based on declared count
-        if (i <= declaredCount) {
-          if (!memberName || memberName.trim() === '') {
-            debugStats.missingMemberNames++;
-            console.log(`  WARNING: Team ${row['Full Name']} declared ${declaredCount} members but member ${i} has no name`);
-          }
-        }
-        
-        if (memberName && memberName.trim() !== '') {
-          const memberId = uuidv4();
-          const member = {
-            id: memberId,
-            name: memberName,
-            email: memberEmail || '',
-            college: row['College'] || '',
-            experienceLevel: row['What is your team\'s collective experience with AI? (Select all that apply)'] || '',
-            themePreference: row['Which theme(s) is your team interested in?'] || '',
-            isTeamMember: true,
-            teamId: teamId,
-            createdAt: new Date().toISOString()
-          };
-          
-          participants.push(member);
-          teamMembersMap.get(teamId).push(memberId);
-          actualMembersForTeam++;
-          debugStats.participants++;
-        }
-      }
-      
-      debugStats.actualMembersCreated += actualMembersForTeam;
-      
-      if (actualMembersForTeam !== declaredCount) {
-        console.log(`  DISCREPANCY: Team ${row['Full Name']} declared ${declaredCount} members but created ${actualMembersForTeam}`);
-      }
-      
-    } else {
-      // Individual participant
-      debugStats.individuals++;
-      
-      const participant = {
-        id: uuidv4(),
-        name: row['Full Name'],
-        email: row['Email Address (please use your college\'s .edu email)'] || '',
-        college: row['College'] || '',
-        experienceLevel: row[' AI Experience Level '] || '',
-        themePreference: row[' Which theme(s) are you most interested in? (We\'ll use this for team matching)  '] || '',
-        seekingTeam: true,
-        createdAt: new Date().toISOString()
-      };
-      
-      participants.push(participant);
-      debugStats.participants++;
+      emailToRowIndex.set(emailLower, index); // Always update to latest
     }
   });
   
-  // Update teams with all member IDs
-  teams.forEach(team => {
-    team.members = teamMembersMap.get(team.id) || [];
-  });
+  // PASS 2: Process rows, using only the last occurrence of each email
+  const processedEmails = new Set();
   
-  // Log final stats
-  console.log("=== IMPORT DEBUG STATS ===");
-  console.log("Total rows processed:", debugStats.totalRowsProcessed);
-  console.log("Individual registrants:", debugStats.individuals);
-  console.log("Team leads:", debugStats.teamLeads);
-  console.log("Declared additional members:", debugStats.declaredAdditionalMembers);
-  console.log("Actual members created:", debugStats.actualMembersCreated);
-  console.log("Missing member names:", debugStats.missingMemberNames);
-  console.log("Total participants created:", debugStats.participants);
-  console.log("Expected stats dashboard count:", debugStats.individuals + debugStats.teamLeads + debugStats.declaredAdditionalMembers);
-  console.log("Management dashboard count:", debugStats.participants);
-  console.log("=========================");
-  
-  // Store the data
-  await localforage.setItem(KEYS.PARTICIPANTS, participants);
-  await localforage.setItem(KEYS.TEAMS, teams);
-  await localforage.setItem(KEYS.CHECKINS, {});
-  
-  return {
-    participants,
-    teams,
-    debugStats // Return debug stats for analysis
-  };
-}
-
-// Function to change team lead
-async function changeTeamLead(teamId, newLeaderId) {
-  const teams = await getAllTeams();
-  const participants = await getAllParticipants();
-  
-  // Find the team
-  const teamIndex = teams.findIndex(t => t.id === teamId);
-  if (teamIndex === -1) throw new Error(`Team with ID ${teamId} not found`);
-  
-  // Find the new leader
-  const newLeaderIndex = participants.findIndex(p => p.id === newLeaderId);
-  if (newLeaderIndex === -1) throw new Error(`Participant with ID ${newLeaderId} not found`);
-  
-  // Check if the new leader is already on another team
-  if (participants[newLeaderIndex].teamId && 
-      participants[newLeaderIndex].teamId !== teamId) {
-    // Get the team name for better error message
-    const currentTeam = teams.find(t => t.id === participants[newLeaderIndex].teamId);
-    const teamName = currentTeam ? currentTeam.name : "another team";
+  for (const row of data) {
+    if (!row['Full Name'] || row['Full Name'].trim() === '') continue;
     
-    throw new Error(`Participant ${participants[newLeaderIndex].name} is already on ${teamName}. Please remove them from that team first.`);
+    const email = row['Email Address (please use your college\'s .edu email)'];
+    if (!email || email.trim() === '') continue;
+    
+    const emailLower = email.toLowerCase().trim();
+    
+    // Skip if we already processed this email (earlier occurrence)
+    if (processedEmails.has(emailLower)) {
+      continue;
+    }
+    processedEmails.add(emailLower);
+    
+    // Check if spectator
+    const registrationType = row['Are you registering as an individual or as a team?'];
+    const isSpectator = registrationType?.includes('SPECTATOR');
+    
+    if (isSpectator) {
+      participants.push({
+        id: uuidv4(),
+        name: row['Full Name'],
+        email: email,
+        college: row['College'] || '',
+        year_of_study: row['Year of Study'] || '',
+        registration_type: 'spectator',
+        is_spectator: true,
+        seeking_team: false,
+        created_at: new Date().toISOString()
+      });
+      continue;
+    }
+    
+    // Check if team or individual
+    const isTeam = registrationType?.includes('team');
+    
+    if (isTeam) {
+      teamCount++;
+      
+      // Create team leader ID
+      const teamLeaderId = uuidv4();
+      const teamId = uuidv4();
+      
+      // Create team leader
+      const teamLeader = {
+        id: teamLeaderId,
+        name: row['Full Name'],
+        email: email,
+        college: row['College'] || '',
+        year_of_study: row['Year of Study'] || '',
+        experience_level: row['What is your team\'s collective experience with AI? (Select all that apply)'] || '',
+        theme_preference: row['Which theme(s) is your team interested in?? (We\'ll use this for room judge balancing + matching)'] || '',
+        registration_type: 'team_lead',
+        is_team_lead: true,
+        seeking_team: false,
+        team_id: teamId,
+        created_at: new Date().toISOString()
+      };
+      
+      participants.push(teamLeader);
+      
+      // Create team
+      const team = {
+        id: teamId,
+        name: `Team ${teamCount}`,
+        leader_id: teamLeaderId,
+        leader_name: row['Full Name'],
+        college: row['College'] || '',
+        theme_preference: row['Which theme(s) is your team interested in?? (We\'ll use this for room judge balancing + matching)'] || '',
+        experience_level: row['What is your team\'s collective experience with AI? (Select all that apply)'] || '',
+        seeking_members: row['Does your team need any additional members?']?.includes('Yes') || false,
+        slots_needed: parseInt(row['How many more team members do you want to be matched with?']) || 0,
+        created_at: new Date().toISOString()
+      };
+      
+      teams.push(team);
+      
+      // Add team members (Additional Team Member 1-4)
+      for (let i = 1; i <= 4; i++) {
+        const memberName = row[`Full Name - Additional Team Member ${i}`];
+        const memberEmail = row[`Email - Additional Team Member ${i} (please use their college .edu email)`];
+        
+        // KEY FIX: Include team members with emails even if name is missing
+        // The email is what matters for communications!
+        if (memberEmail && memberEmail.trim() !== '') {
+          const memberEmailLower = memberEmail.toLowerCase().trim();
+          
+          // Check for duplicates
+          if (processedEmails.has(memberEmailLower)) {
+            duplicateReport.teamMemberDuplicates.push({
+              email: memberEmail,
+              name: memberName || 'Name not provided',
+              teamLead: row['Full Name'],
+              reason: 'Already registered as main participant'
+            });
+            console.warn(`Duplicate team member email skipped: ${memberEmail}`);
+            continue;
+          }
+          processedEmails.add(memberEmailLower);
+          
+          // Use placeholder name if name is missing
+          const displayName = (memberName && memberName.trim() !== '') 
+            ? memberName 
+            : `Team Member ${i} (${memberEmail.split('@')[0]})`;
+          
+          participants.push({
+            id: uuidv4(),
+            name: displayName,
+            email: memberEmail,
+            college: row['College'] || '',
+            experience_level: row['What is your team\'s collective experience with AI? (Select all that apply)'] || '',
+            theme_preference: row['Which theme(s) is your team interested in?? (We\'ll use this for room judge balancing + matching)'] || '',
+            registration_type: 'team_member',
+            is_team_member: true,
+            seeking_team: false,
+            team_id: teamId,
+            created_at: new Date().toISOString()
+          });
+          
+          console.log(`✅ Added team member: ${displayName} (${memberEmail})${!memberName ? ' [name missing, using placeholder]' : ''}`);
+        }
+      }
+    } else {
+      // Individual participant
+      participants.push({
+        id: uuidv4(),
+        name: row['Full Name'],
+        email: email,
+        college: row['College'] || '',
+        year_of_study: row['Year of Study'] || '',
+        experience_level: row[' AI Experience Level '] || '',
+        theme_preference: row['Which theme are you most interested in? (We\'ll use this for team matching)'] || '',
+        registration_type: 'individual',
+        seeking_team: true,
+        created_at: new Date().toISOString()
+      });
+    }
   }
   
-  // Get the current leader
-  const currentLeaderId = teams[teamIndex].leaderId;
-  const currentLeaderIndex = participants.findIndex(p => p.id === currentLeaderId);
+  console.log(`Prepared ${participants.length} participants and ${teams.length} teams for import`);
   
-  // Make sure the new leader is on the team or being added to it
-  if (!teams[teamIndex].members.includes(newLeaderId)) {
-    teams[teamIndex].members.push(newLeaderId);
+  // Print duplicate report
+  console.log('\n=== DUPLICATE DETECTION REPORT ===');
+  console.log(`Total duplicates found: ${duplicateReport.totalDuplicates}`);
+  
+  if (duplicateReport.duplicatesFound.length > 0) {
+    console.log('\n📧 Main Registration Duplicates (Kept LATEST submission):');
+    duplicateReport.duplicatesFound.forEach(dup => {
+      console.log(`  • ${dup.email}`);
+      console.log(`    - First: "${dup.firstName}" (row ${dup.firstRow}) ❌ SKIPPED`);
+      console.log(`    - Latest: "${dup.latestName}" (row ${dup.latestRow}) ✅ KEPT`);
+    });
   }
   
-  // Update previous team lead status (demote to team member)
-  if (currentLeaderIndex !== -1) {
-    participants[currentLeaderIndex].isTeamLead = false;
-    participants[currentLeaderIndex].isTeamMember = true;
-    participants[currentLeaderIndex].updatedAt = new Date().toISOString();
+  if (duplicateReport.teamMemberDuplicates.length > 0) {
+    console.log('\n👥 Team Member Duplicates (Already registered separately):');
+    duplicateReport.teamMemberDuplicates.forEach(dup => {
+      console.log(`  • ${dup.name} (${dup.email})`);
+      console.log(`    - Listed on ${dup.teamLead}'s team but already registered ❌ SKIPPED`);
+    });
   }
   
-  // Update new team lead status
-  participants[newLeaderIndex].seekingTeam = false;
-  participants[newLeaderIndex].isTeamLead = true;
-  participants[newLeaderIndex].isTeamMember = false;
-  participants[newLeaderIndex].teamId = teamId;
-  participants[newLeaderIndex].updatedAt = new Date().toISOString();
+  console.log('\n✅ Import Summary:');
+  console.log(`  - Total CSV rows: ${data.length}`);
+  console.log(`  - Participants to import: ${participants.length}`);
+  console.log(`  - Teams to import: ${teams.length}`);
+  console.log(`  - Duplicates removed: ${duplicateReport.totalDuplicates + duplicateReport.teamMemberDuplicates.length}`);
+  console.log('==================================\n');
   
-  // Update team
-  teams[teamIndex].leaderId = newLeaderId;
-  teams[teamIndex].leaderName = participants[newLeaderIndex].name;
-  teams[teamIndex].updatedAt = new Date().toISOString();
+  // Strategy: Insert in correct order to avoid foreign key conflicts
+  // 1. Insert teams WITHOUT leader_id (to avoid circular reference)
+  // 2. Insert participants (which can now reference teams)
+  // 3. Update teams to add leader_id (now that participants exist)
   
-  // Save changes
-  await localforage.setItem(KEYS.TEAMS, teams);
-  await localforage.setItem(KEYS.PARTICIPANTS, participants);
+  if (teams.length === 0 && participants.length === 0) {
+    return { participants: [], teams: [] };
+  }
+  
+  // Step 1: Insert teams without leader_id first
+  let insertedTeams = [];
+  if (teams.length > 0) {
+    // Prepare teams without leader_id to avoid foreign key constraint
+    const teamsWithoutLeader = teams.map(team => {
+      const { leader_id, ...teamWithoutLeader } = team;
+      return teamWithoutLeader;
+    });
+    
+    const { data: teamsData, error: teamsError } = await supabase
+      .from('teams')
+      .insert(teamsWithoutLeader)
+      .select();
+    
+    if (teamsError) {
+      console.error('Error inserting teams:', teamsError);
+      throw teamsError;
+    }
+    insertedTeams = teamsData;
+    console.log(`Inserted ${insertedTeams.length} teams (without leaders)`);
+  }
+  
+  // Step 2: Insert participants (they can now reference the teams)
+  let insertedParticipants = [];
+  if (participants.length > 0) {
+    const { data: participantsData, error: participantsError } = await supabase
+      .from('participants')
+      .insert(participants)
+      .select();
+    
+    if (participantsError) {
+      console.error('Error inserting participants:', participantsError);
+      throw participantsError;
+    }
+    insertedParticipants = participantsData;
+    console.log(`Inserted ${insertedParticipants.length} participants`);
+  }
+  
+  // Step 3: Update teams to add leader_id (now that participants exist)
+  if (teams.length > 0 && insertedParticipants.length > 0) {
+    // Create a map of team_id -> leader_id from original teams array
+    const teamLeaderMap = {};
+    teams.forEach(team => {
+      if (team.leader_id) {
+        teamLeaderMap[team.id] = team.leader_id;
+      }
+    });
+    
+    // Update each team with its leader
+    const updatePromises = insertedTeams.map(async (team) => {
+      const leaderId = teamLeaderMap[team.id];
+      if (leaderId) {
+        const { error } = await supabase
+          .from('teams')
+          .update({ leader_id: leaderId })
+          .eq('id', team.id);
+        
+        if (error) {
+          console.error(`Error updating team ${team.name} with leader:`, error);
+        }
+      }
+    });
+    
+    await Promise.all(updatePromises);
+    console.log(`Updated ${teams.length} teams with leader references`);
+  }
   
   return {
-    team: teams[teamIndex],
-    previousTeamLead: currentLeaderIndex !== -1 ? participants[currentLeaderIndex] : null,
-    newTeamLead: participants[newLeaderIndex]
+    participants: insertedParticipants,
+    teams: insertedTeams,
+    duplicateReport: duplicateReport
   };
 }
 
-// Backup and restore functions
+// ==================== BACKUP & RESTORE ====================
+
 async function exportAllData() {
-  await initializeStorage();
-  
-  const participants = await localforage.getItem(KEYS.PARTICIPANTS) || [];
-  const teams = await localforage.getItem(KEYS.TEAMS) || [];
-  const checkins = await localforage.getItem(KEYS.CHECKINS) || {};
+  const participants = await getAllParticipants();
+  const teams = await getAllTeams();
+  const checkins = await getCheckins();
   
   const exportData = {
     timestamp: new Date().toISOString(),
@@ -638,7 +794,6 @@ async function exportAllData() {
     checkins
   };
   
-  // Return JSON data that can be downloaded
   return JSON.stringify(exportData, null, 2);
 }
 
@@ -650,16 +805,48 @@ async function importAllData(jsonData) {
       throw new Error("Invalid backup data: missing required collections");
     }
     
-    // Store imported data
-    await localforage.setItem(KEYS.PARTICIPANTS, data.participants || []);
-    await localforage.setItem(KEYS.TEAMS, data.teams || []);
-    await localforage.setItem(KEYS.CHECKINS, data.checkins || {});
+    // Clear existing data
+    await supabase.from('check_ins').delete().neq('id', '00000000-0000-0000-0000-000000000000');
+    await supabase.from('participants').delete().neq('id', '00000000-0000-0000-0000-000000000000');
+    await supabase.from('teams').delete().neq('id', '00000000-0000-0000-0000-000000000000');
+    
+    // Insert teams first
+    if (data.teams.length > 0) {
+      const { error: teamsError } = await supabase
+        .from('teams')
+        .insert(data.teams);
+      
+      if (teamsError) throw teamsError;
+    }
+    
+    // Insert participants
+    if (data.participants.length > 0) {
+      const { error: participantsError } = await supabase
+        .from('participants')
+        .insert(data.participants);
+      
+      if (participantsError) throw participantsError;
+    }
+    
+    // Restore check-ins if they exist
+    if (data.checkins) {
+      const checkInRecords = Object.entries(data.checkins).map(([participantId, timestamp]) => ({
+        participant_id: participantId,
+        checked_in_at: timestamp
+      }));
+      
+      if (checkInRecords.length > 0) {
+        await supabase
+          .from('check_ins')
+          .insert(checkInRecords);
+      }
+    }
     
     return {
       success: true,
       participants: data.participants.length,
       teams: data.teams.length,
-      checkins: Object.keys(data.checkins).length
+      checkins: data.checkins ? Object.keys(data.checkins).length : 0
     };
   } catch (error) {
     console.error("Error importing data:", error);
@@ -667,35 +854,27 @@ async function importAllData(jsonData) {
   }
 }
 
-// Function to get checked-in participants for accounting/attendance reporting
 async function exportCheckedInParticipantsCSV() {
-  await initializeStorage();
-  
-  // Get participants and checkins
-  const participants = await localforage.getItem(KEYS.PARTICIPANTS) || [];
-  const checkins = await localforage.getItem(KEYS.CHECKINS) || {};
+  const participants = await getAllParticipants();
+  const checkins = await getCheckins();
   
   // Filter participants who are checked in
   const checkedInParticipants = participants.filter(p => checkins[p.id]);
   
   // Build CSV header and rows
   const headers = ['First Name', 'Last Name', 'School', 'Email'];
-  
   const csvRows = [];
   csvRows.push(headers.join(','));
   
   // Process each checked-in participant
   checkedInParticipants.forEach(participant => {
-    // Extract first and last name
     const nameParts = (participant.name || '').split(' ');
     const firstName = nameParts.length > 0 ? nameParts[0] : '';
     const lastName = nameParts.length > 1 ? nameParts.slice(1).join(' ') : '';
     
-    // Format fields for CSV and escape values that need it
     const formatCSVField = (value) => {
       if (value === null || value === undefined) return '';
       const stringValue = String(value);
-      // If the value contains a comma, quote, or newline, wrap it in quotes and escape internal quotes
       if (stringValue.includes(',') || stringValue.includes('"') || stringValue.includes('\n')) {
         return `"${stringValue.replace(/"/g, '""')}"`;
       }
@@ -715,7 +894,87 @@ async function exportCheckedInParticipantsCSV() {
   return csvRows.join('\n');
 }
 
-// Export functions
+// Export all functions
+// ==================== TEAM MATCHING OPERATIONS ====================
+
+/**
+ * Assign a participant to a team (smart matching)
+ * IMPORTANT: Does NOT change participant's theme_preference
+ * The team's theme is what matters for the team!
+ */
+async function assignParticipantToTeam(participantId, teamId) {
+  try {
+    // Get the team to use its theme
+    const { data: team, error: teamError } = await supabase
+      .from('teams')
+      .select('theme_preference')
+      .eq('id', teamId)
+      .single();
+    
+    if (teamError) throw teamError;
+    
+    // Update participant with team assignment
+    // Always use team's theme when assigning to a team
+    const { data: participant, error: participantError } = await supabase
+      .from('participants')
+      .update({
+        team_id: teamId,
+        is_team_member: true,
+        seeking_team: false,
+        theme_preference: team.theme_preference || '' // Use team's theme
+      })
+      .eq('id', participantId)
+      .select()
+      .single();
+    
+    if (participantError) throw participantError;
+    
+    console.log(`✅ Assigned participant ${participantId} to team ${teamId} with theme: ${team.theme_preference}`);
+    return participant;
+  } catch (error) {
+    console.error('Error assigning participant to team:', error);
+    throw error;
+  }
+}
+
+/**
+ * Batch assign multiple participants to teams
+ */
+async function batchAssignParticipantsToTeams(assignments) {
+  const results = [];
+  const errors = [];
+  
+  for (const assignment of assignments) {
+    try {
+      const result = await assignParticipantToTeam(
+        assignment.seekerId,
+        assignment.teamId
+      );
+      results.push({
+        success: true,
+        seekerId: assignment.seekerId,
+        teamId: assignment.teamId,
+        data: result
+      });
+    } catch (error) {
+      errors.push({
+        success: false,
+        seekerId: assignment.seekerId,
+        teamId: assignment.teamId,
+        error: error.message
+      });
+    }
+  }
+  
+  console.log(`✅ Batch assignment complete: ${results.length} succeeded, ${errors.length} failed`);
+  
+  return {
+    successful: results,
+    failed: errors,
+    total: assignments.length
+  };
+}
+
 export {
   getAllParticipants,
   addParticipant,
@@ -734,5 +993,7 @@ export {
   importCSVDataToStorage,
   exportAllData,
   importAllData,
-  exportCheckedInParticipantsCSV
+  exportCheckedInParticipantsCSV,
+  assignParticipantToTeam,
+  batchAssignParticipantsToTeams
 };

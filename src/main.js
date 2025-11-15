@@ -1,7 +1,7 @@
 import './style.css';
 import { Chart } from 'chart.js/auto';
 import Papa from 'papaparse';
-import { importCSVDataToStorage } from './utils/storage';
+import { importCSVDataToStorage, getAllParticipants, getAllTeams } from './utils/storage';
 import ManagementDashboard from './components/ManagementDashboard';
 
 // Create HTML structure for the dashboard
@@ -24,19 +24,7 @@ document.querySelector('#app').innerHTML = `
     
     <div class="tab-content">
       <div class="tab-pane fade" id="stats-content">
-        <div class="row mb-4">
-          <div class="col-md-12">
-            <div class="card">
-              <div class="card-body">
-                <h5 class="card-title">Upload Registration CSV</h5>
-                <input type="file" id="csv-file" class="form-control" accept=".csv">
-                <small class="text-muted">Upload the latest "The Generator Buildathon Registration - Spring 2025 - Form responses.csv" file</small>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div id="dashboard" class="d-none">
+        <div id="dashboard">
           <div class="row mb-4">
             <div class="col-md-3">
               <div class="card dashboard-card stat-card bg-light">
@@ -209,8 +197,30 @@ document.querySelectorAll('#dashboardTabs .nav-link').forEach(tab => {
     this.classList.add('active');
     const target = this.getAttribute('data-bs-target');
     document.querySelector(target).classList.add('show', 'active');
+    
+    // Auto-load Stats Dashboard when tab is clicked
+    if (target === '#stats-content') {
+      loadStatsFromDatabase();
+    }
   });
 });
+
+// Auto-load stats on page load
+async function loadStatsFromDatabase() {
+  try {
+    const participants = await getAllParticipants();
+    const teams = await getAllTeams();
+    
+    if (participants.length > 0 || teams.length > 0) {
+      analyzeDataFromSupabase(participants, teams);
+      console.log('📊 Stats Dashboard loaded from database');
+    } else {
+      console.log('⚠️ No data in database yet. Import CSV first from Participant Management.');
+    }
+  } catch (error) {
+    console.error('Error loading stats from database:', error);
+  }
+}
 
 // Management dashboard initialization
 let managementInitialized = false;
@@ -244,7 +254,6 @@ let parsedData = [];
 let stats = null;
 
 // Get filter elements
-const fileInput = document.getElementById('csv-file');
 const dashboard = document.getElementById('dashboard');
 const filterStatus = document.getElementById('filter-status');
 const filterTheme = document.getElementById('filter-theme');
@@ -257,62 +266,12 @@ filterTheme?.addEventListener('change', applyFilters);
 filterSchool?.addEventListener('change', applyFilters);
 filterExperience?.addEventListener('change', applyFilters);
 
-fileInput?.addEventListener('change', function(e) {
-  const file = e.target.files[0];
-  if (!file) return;
+function analyzeDataFromSupabase(participants, teams) {
+  // Store for filtering
+  parsedData = participants;
   
-  // Parse CSV
-  Papa.parse(file, {
-    header: true,
-    complete: async function(results) {
-      parsedData = results.data.filter(row => row['Full Name'] && row['Full Name'].trim() !== '');
-      
-      // Also import data to storage for management features
-      try {
-        const result = await importCSVDataToStorage(parsedData);
-        console.log("CSV import completed with storage result:", result.debugStats);
-        
-        // Analyze management data after import
-        console.log("Management dashboard will show", result.participants.length, "participants");
-      } catch (error) {
-        console.error('Error importing to storage:', error);
-      }
-      
-      // Analyze data for stats dashboard
-      const statsResult = analyzeData(parsedData);
-      console.log("Stats dashboard will show", statsResult.totalRegistrants, "registrants");
-      dashboard.classList.remove('d-none');
-    },
-    error: function(error) {
-      console.error('Error parsing CSV:', error);
-      alert('Error parsing CSV file. Please check the format and try again.');
-    }
-  });
-});
-
-function analyzeData(data) {
-  // Debug: Print info about columns and team status
-  console.log("First 3 teams:");
-  data.filter(row => row[' Are you registering as an individual or as a team? '] && 
-                    row[' Are you registering as an individual or as a team? '].includes('team'))
-    .slice(0, 3)
-    .forEach(team => {
-      console.log("Team Lead:", team['Full Name']);
-      console.log("Need members?:", team[' Does your team need any additional members?']);
-      console.log("How many?:", team['How many more team members do you want to be matched with?']);
-      console.log("Additional Members:", team[' How many additional team members do you have? (not including yourself) - *Reminder, teams are restricted to 5 members maximum. Make sure you enter the additional members information in the following questions. If you do not, they will not be placed on your team.']);
-      
-      // Check if all declared members have names
-      const declaredCount = parseInt(team[' How many additional team members do you have? (not including yourself) - *Reminder, teams are restricted to 5 members maximum. Make sure you enter the additional members information in the following questions. If you do not, they will not be placed on your team.']) || 0;
-      for (let i = 1; i <= declaredCount; i++) {
-        const memberName = team[`Full Name - Additional Team Member ${i}`];
-        console.log(`  Member ${i} name: ${memberName || 'MISSING'}`);
-      }
-      console.log("----------------");
-    });
-  
-  // Process data
-  stats = calculateStats(data);
+  // Calculate stats from Supabase data
+  stats = calculateStatsFromSupabase(participants, teams);
   
   // Display statistics
   document.getElementById('total-registrants').textContent = stats.totalRegistrants;
@@ -334,11 +293,11 @@ function analyzeData(data) {
   renderExperienceChart(stats.experienceData);
   renderTeamStatusChart(stats.teamStatusData);
   
-  // Render table with all data initially
-  renderRegistrantsTable(data);
+  // Render table with Supabase data
+  renderRegistrantsTableFromSupabase(participants, teams);
   
   // Render team matching opportunities
-  renderTeamMatching(data, stats);
+  renderTeamMatchingFromSupabase(participants, teams);
   
   return stats;
 }
@@ -646,6 +605,177 @@ function mapToChartData(map) {
     labels: Array.from(map.keys()),
     values: Array.from(map.values())
   };
+}
+
+// New function to calculate stats from Supabase data
+function calculateStatsFromSupabase(participants, teams) {
+  // Filter out spectators
+  const nonSpectators = participants.filter(p => !p.is_spectator);
+  
+  // Count individuals (seeking team, not on a team, not a team lead)
+  const individuals = nonSpectators.filter(p => 
+    p.registration_type === 'individual' || 
+    (p.seeking_team && !p.team_id && !p.is_team_lead)
+  );
+  
+  // Maps for chart data
+  const schools = new Map();
+  const themes = new Map();
+  const experience = new Map();
+  const teamStatus = new Map([
+    ['Complete Teams', 0],
+    ['Teams Seeking Members', 0],
+    ['Individuals Seeking Teams', individuals.length]
+  ]);
+  
+  // Count teams seeking members
+  const teamsSeeking = teams.filter(t => t.seeking_members).length;
+  teamStatus.set('Teams Seeking Members', teamsSeeking);
+  teamStatus.set('Complete Teams', teams.length - teamsSeeking);
+  
+  // Calculate total open slots
+  const totalOpenSlots = teams.reduce((sum, t) => sum + (t.slots_needed || 0), 0);
+  
+  // Process participants for school, theme, and experience stats
+  nonSpectators.forEach(p => {
+    // Count schools
+    const school = p.college || 'Unknown';
+    schools.set(school, (schools.get(school) || 0) + 1);
+    
+    // Count themes
+    let theme = p.theme_preference || 'Unknown';
+    // Simplify theme names
+    if (theme.includes('Applied Biotech') || theme.includes('Biotech Discovery')) {
+      theme = 'Biotech Solutions';
+    } else if (theme.includes('Entrepreneurial AI')) {
+      theme = 'Entrepreneurial AI';
+    } else if (theme.includes('Open to any')) {
+      theme = 'Open to any theme';
+    }
+    themes.set(theme, (themes.get(theme) || 0) + 1);
+    
+    // Count experience levels
+    let exp = 'Unknown';
+    if (p.experience_level) {
+      const expText = p.experience_level.toLowerCase();
+      if (expText.includes('beginner') || expText.includes('using ai tools')) {
+        exp = 'Beginner';
+      } else if (expText.includes('intermediate') || expText.includes('implementing')) {
+        exp = 'Intermediate';
+      } else if (expText.includes('advanced') || expText.includes('building')) {
+        exp = 'Advanced';
+      } else if (expText.includes('expert') || expText.includes('custom')) {
+        exp = 'Expert';
+      }
+    }
+    experience.set(exp, (experience.get(exp) || 0) + 1);
+  });
+  
+  return {
+    totalRegistrants: nonSpectators.length,
+    individualSignups: individuals.length,
+    totalTeams: teams.length,
+    teamsSeeking,
+    totalOpenSlots,
+    schoolsData: sortMapByValue(schools),
+    themesData: sortMapByValue(themes),
+    experienceData: mapToChartData(experience),
+    teamStatusData: mapToChartData(teamStatus)
+  };
+}
+
+// New function to render table from Supabase data
+function renderRegistrantsTableFromSupabase(participants, teams) {
+  const tbody = document.getElementById('registrants-table');
+  tbody.innerHTML = '';
+  
+  // Filter out spectators
+  const nonSpectators = participants.filter(p => !p.is_spectator);
+  
+  nonSpectators.forEach(p => {
+    const row = document.createElement('tr');
+    
+    // Determine team status
+    let teamStatusText = 'Individual';
+    if (p.is_team_lead) {
+      teamStatusText = 'Team Lead';
+    } else if (p.is_team_member) {
+      teamStatusText = 'Team Member';
+    }
+    
+    // Get team info if applicable
+    let teamInfo = '-';
+    if (p.team_id) {
+      const team = teams.find(t => t.id === p.team_id);
+      if (team) {
+        teamInfo = team.name;
+      }
+    }
+    
+    row.innerHTML = `
+      <td>${p.name}</td>
+      <td>${p.college || '-'}</td>
+      <td>${p.registration_type || 'Individual'}</td>
+      <td>${teamStatusText}</td>
+      <td>${p.theme_preference ? p.theme_preference.substring(0, 50) : '-'}</td>
+      <td>${p.experience_level ? p.experience_level.substring(0, 30) : '-'}</td>
+    `;
+    tbody.appendChild(row);
+  });
+}
+
+// New function to render team matching from Supabase data
+function renderTeamMatchingFromSupabase(participants, teams) {
+  const teamsSeekingList = document.getElementById('teams-seeking-list');
+  const individualsSeekingList = document.getElementById('individuals-seeking-list');
+  
+  teamsSeekingList.innerHTML = '';
+  individualsSeekingList.innerHTML = '';
+  
+  // Teams seeking members
+  const teamsSeekingMembers = teams.filter(t => t.seeking_members);
+  teamsSeekingMembers.forEach(team => {
+    const li = document.createElement('li');
+    li.className = 'list-group-item';
+    li.innerHTML = `
+      <strong>${team.name}</strong><br>
+      <small>Theme: ${team.theme_preference || 'Any'}</small><br>
+      <small>Looking for: ${team.slots_needed || 0} member(s)</small>
+    `;
+    teamsSeekingList.appendChild(li);
+  });
+  
+  if (teamsSeekingMembers.length === 0) {
+    const li = document.createElement('li');
+    li.className = 'list-group-item text-muted';
+    li.textContent = 'No teams currently seeking members';
+    teamsSeekingList.appendChild(li);
+  }
+  
+  // Individuals seeking teams
+  const individualsSeekingTeams = participants.filter(p => 
+    !p.is_spectator && 
+    (p.registration_type === 'individual' || p.seeking_team) && 
+    !p.team_id
+  );
+  
+  individualsSeekingTeams.slice(0, 10).forEach(p => {
+    const li = document.createElement('li');
+    li.className = 'list-group-item';
+    li.innerHTML = `
+      <strong>${p.name}</strong><br>
+      <small>School: ${p.college || 'Unknown'}</small><br>
+      <small>Theme Interest: ${p.theme_preference ? p.theme_preference.substring(0, 40) : 'Any'}</small>
+    `;
+    individualsSeekingList.appendChild(li);
+  });
+  
+  if (individualsSeekingTeams.length === 0) {
+    const li = document.createElement('li');
+    li.className = 'list-group-item text-muted';
+    li.textContent = 'No individuals currently seeking teams';
+    individualsSeekingList.appendChild(li);
+  }
 }
 
 function renderSchoolsChart(data) {
