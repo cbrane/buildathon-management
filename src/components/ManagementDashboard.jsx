@@ -10,6 +10,7 @@ import {
   importAllData,
   exportCheckedInParticipantsCSV
 } from '../utils/storage';
+import { supabase } from '../utils/supabase';
 import Papa from 'papaparse';
 
 export default function ManagementDashboard() {
@@ -22,6 +23,7 @@ export default function ManagementDashboard() {
   const [teams, setTeams] = useState([]);
   const [checkins, setCheckins] = useState({});
   const [showDataMenu, setShowDataMenu] = useState(false);
+  const [realtimeStatus, setRealtimeStatus] = useState('connecting');
   
   // Refs for file input elements
   const csvImportRef = useRef(null);
@@ -34,8 +36,100 @@ export default function ManagementDashboard() {
     checkedInCount: 0
   });
 
+  // Initial data load
   useEffect(() => {
     loadData();
+  }, []);
+
+  // Auto-update stats whenever data changes (from initial load OR realtime updates)
+  useEffect(() => {
+    updateStats(participants, teams, checkins);
+  }, [participants, teams, checkins]);
+
+  // Set up realtime subscriptions
+  useEffect(() => {
+    const participantsSubscription = supabase
+      .channel('participants-all-changes')
+      .on('postgres_changes', 
+        { event: '*', schema: 'public', table: 'participants' },
+        (payload) => {
+          console.log('🔄 Participant change:', payload.eventType, payload.new?.full_name || payload.old?.full_name);
+          
+          // Optimistic update - apply change immediately without refetching
+          setParticipants(prevParticipants => {
+            if (payload.eventType === 'INSERT') {
+              return [...prevParticipants, payload.new];
+            } else if (payload.eventType === 'UPDATE') {
+              return prevParticipants.map(p => p.id === payload.new.id ? payload.new : p);
+            } else if (payload.eventType === 'DELETE') {
+              return prevParticipants.filter(p => p.id !== payload.old.id);
+            }
+            return prevParticipants;
+          });
+          // Stats will auto-update via useEffect watching participants state
+        }
+      )
+      .subscribe((status) => {
+        if (status === 'SUBSCRIBED') {
+          console.log('✅ Subscribed to participants changes');
+          setRealtimeStatus('connected');
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          console.error('❌ Realtime subscription error:', status);
+          setRealtimeStatus('error');
+        }
+      });
+    
+    const teamsSubscription = supabase
+      .channel('teams-all-changes')
+      .on('postgres_changes',
+        { event: '*', schema: 'public', table: 'teams' },
+        (payload) => {
+          console.log('🔄 Team change:', payload.eventType, payload.new?.name || payload.old?.name);
+          
+          // Optimistic update - apply change immediately
+          setTeams(prevTeams => {
+            if (payload.eventType === 'INSERT') {
+              return [...prevTeams, payload.new];
+            } else if (payload.eventType === 'UPDATE') {
+              return prevTeams.map(t => t.id === payload.new.id ? payload.new : t);
+            } else if (payload.eventType === 'DELETE') {
+              return prevTeams.filter(t => t.id !== payload.old.id);
+            }
+            return prevTeams;
+          });
+          // Stats will auto-update via useEffect watching teams state
+        }
+      )
+      .subscribe();
+    
+    const checkInsSubscription = supabase
+      .channel('check-ins-changes')
+      .on('postgres_changes',
+        { event: '*', schema: 'public', table: 'check_ins' },
+        (payload) => {
+          console.log('🔄 Check-in change:', payload.eventType);
+          
+          // Optimistic update - apply change immediately
+          setCheckins(prevCheckins => {
+            const newCheckins = { ...prevCheckins };
+            if (payload.eventType === 'INSERT') {
+              newCheckins[payload.new.participant_id] = payload.new.checked_in_at;
+            } else if (payload.eventType === 'DELETE') {
+              delete newCheckins[payload.old.participant_id];
+            }
+            return newCheckins;
+          });
+          // Stats will auto-update via useEffect watching checkins state
+        }
+      )
+      .subscribe();
+    
+    // Cleanup subscriptions on unmount
+    return () => {
+      participantsSubscription.unsubscribe();
+      teamsSubscription.unsubscribe();
+      checkInsSubscription.unsubscribe();
+    };
   }, []);
 
   async function loadData() {
@@ -47,35 +141,64 @@ export default function ManagementDashboard() {
       setParticipants(participantsData || []);
       setTeams(teamsData || []);
       setCheckins(checkinsData || {});
-      
-      // Calculate stats
-      updateStats(participantsData || [], teamsData || [], checkinsData || {});
+      // Stats will auto-update via useEffect watching state changes
     } catch (error) {
       console.error('Error loading data:', error);
     }
   }
 
   function updateStats(participantsData, teamsData, checkinsData) {
-    // Count seekers - participants who are not on any team and not a team lead
-    const participantsWithoutTeam = participantsData.filter(p => 
-      !p.teamId && !p.isTeamLead && !p.isTeamMember
-    ).length;
+    // Filter out spectators from all counts
+    const nonSpectators = participantsData.filter(p => !p.is_spectator);
     
     // Count teams that are seeking additional members
-    const teamsSeekingMembers = teamsData.filter(t => t.seekingMembers).length;
+    const teamsSeekingMembers = teamsData.filter(t => t.seeking_members).length;
+    
+    // Get list of teams that are seeking members
+    const teamsSeekingIds = new Set(
+      teamsData.filter(t => t.seeking_members).map(t => t.id)
+    );
+    
+    // Count SEEKERS correctly:
+    // 1. Individuals who registered solo and aren't on a team yet
+    const individualsWithoutTeam = nonSpectators.filter(p => 
+      p.seeking_team === true && 
+      !p.team_id && 
+      !p.is_team_lead && 
+      !p.is_team_member
+    ).length;
+    
+    // 2. Team members on teams that are still seeking additional members
+    const teamMembersOnSeekingTeams = nonSpectators.filter(p =>
+      p.team_id && teamsSeekingIds.has(p.team_id)
+    ).length;
+    
+    // Total seekers = individuals + team members on seeking teams
+    const totalSeekers = individualsWithoutTeam + teamMembersOnSeekingTeams;
     
     // Count checked-in participants
     const checkedInCount = Object.keys(checkinsData).length;
     
     // Log the count for debugging
-    console.log(`Seekers: ${participantsWithoutTeam} out of ${participantsData.length} total participants`);
-    console.log(`Team members: ${participantsData.filter(p => p.isTeamMember).length}`);
-    console.log(`Team leads: ${participantsData.filter(p => p.isTeamLead).length}`);
+    console.log('=== STATS DEBUG ===');
+    console.log(`Total participants (including spectators): ${participantsData.length}`);
+    console.log(`Non-spectators: ${nonSpectators.length}`);
+    console.log(`Spectators: ${participantsData.filter(p => p.is_spectator).length}`);
+    console.log(`\nSEEKERS BREAKDOWN:`);
+    console.log(`  - Individuals without teams: ${individualsWithoutTeam}`);
+    console.log(`  - Team members on seeking teams: ${teamMembersOnSeekingTeams}`);
+    console.log(`  - TOTAL SEEKERS: ${totalSeekers}`);
+    console.log(`\nOTHER STATS:`);
+    console.log(`Team members: ${participantsData.filter(p => p.is_team_member).length}`);
+    console.log(`Team leads: ${participantsData.filter(p => p.is_team_lead).length}`);
+    console.log(`Total teams: ${teamsData.length}`);
+    console.log(`Teams seeking members: ${teamsSeekingMembers}`);
+    console.log('==================');
     
     setStats({
-      totalParticipants: participantsData.length,
+      totalParticipants: nonSpectators.length,
       totalTeams: teamsData.length,
-      participantsWithoutTeam,
+      participantsWithoutTeam: totalSeekers, // This is the "Seekers" count shown in UI
       teamsSeekingMembers,
       checkedInCount
     });
@@ -174,6 +297,56 @@ export default function ManagementDashboard() {
     }
   }
   
+  // Handle resetting the database with double confirmation
+  async function handleResetDatabase() {
+    // First confirmation
+    const firstConfirm = window.confirm(
+      '⚠️ WARNING: Reset Database?\n\n' +
+      'This will PERMANENTLY DELETE all data:\n' +
+      '• All participants\n' +
+      '• All teams\n' +
+      '• All check-ins\n\n' +
+      'This action CANNOT be undone!\n\n' +
+      'Click OK to proceed to final confirmation.'
+    );
+    
+    if (!firstConfirm) {
+      return; // User cancelled
+    }
+    
+    // Second confirmation - type DELETE
+    const typedConfirmation = prompt(
+      '🚨 FINAL CONFIRMATION 🚨\n\n' +
+      'Type the word DELETE (all caps) to confirm:\n\n' +
+      'This will erase ALL data from the database.\n' +
+      'This action is PERMANENT and CANNOT be reversed.'
+    );
+    
+    if (typedConfirmation !== 'DELETE') {
+      alert('Reset cancelled. Database was not modified.');
+      return;
+    }
+    
+    // Execute reset
+    try {
+      const { supabase } = await import('../utils/supabase');
+      
+      // Delete all data from tables
+      await supabase.from('check_ins').delete().neq('id', '00000000-0000-0000-0000-000000000000');
+      await supabase.from('participants').delete().neq('id', '00000000-0000-0000-0000-000000000000');
+      await supabase.from('teams').delete().neq('id', '00000000-0000-0000-0000-000000000000');
+      
+      // Reload data
+      await loadData();
+      
+      alert('✅ Database reset complete!\n\nAll data has been deleted.');
+      console.log('🗑️ Database reset successful');
+    } catch (error) {
+      console.error('Error resetting database:', error);
+      alert('❌ Failed to reset database. Please try again or contact support.');
+    }
+  }
+
   // Handle importing data from a JSON backup file
   async function handleImportBackup(file) {
     try {
@@ -226,7 +399,14 @@ export default function ManagementDashboard() {
     <div className="container mt-4">
       <div className="d-flex justify-content-between align-items-center mb-2">
         <h2>Buildathon Management Dashboard</h2>
-        <div className="d-flex gap-2">
+        <div className="d-flex gap-2 align-items-center">
+          {/* Realtime Connection Status */}
+          <span className={`badge ${realtimeStatus === 'connected' ? 'bg-success' : realtimeStatus === 'error' ? 'bg-danger' : 'bg-warning'}`}>
+            {realtimeStatus === 'connected' && '● Live'}
+            {realtimeStatus === 'error' && '○ Disconnected'}
+            {realtimeStatus === 'connecting' && '○ Connecting...'}
+          </span>
+          
           <button
             className="btn btn-outline-secondary"
             onClick={() => setShowStats(!showStats)}
@@ -294,14 +474,25 @@ export default function ManagementDashboard() {
               </li>
               <li><hr className="dropdown-divider" /></li>
               <li>
+                <div className="dropdown-header text-danger">Danger Zone</div>
+              </li>
+              <li>
                 <button 
-                  className="dropdown-item text-danger" 
+                  className="dropdown-item text-danger fw-bold" 
                   type="button"
-                  onClick={() => {
-                    if (window.confirm('Are you 100% sure you want to close this menu? Any unsaved data will be lost.')) {
-                      setShowDataMenu(false);
-                    }
-                  }}
+                  onClick={handleResetDatabase}
+                  title="Permanently delete all data from the database"
+                >
+                  <i className="bi bi-trash3 me-2"></i>
+                  Reset Database
+                </button>
+              </li>
+              <li><hr className="dropdown-divider" /></li>
+              <li>
+                <button 
+                  className="dropdown-item" 
+                  type="button"
+                  onClick={() => setShowDataMenu(false)}
                 >
                   <i className="bi bi-x-circle me-2"></i>
                   Close Menu

@@ -4,6 +4,7 @@ import React, { useState, useMemo } from 'react';
 export default function TeamForm({
   team = null,
   participants = [],
+  teams = [],
   onSubmit,
   onCancel,
   title = "Add New Team"
@@ -24,13 +25,13 @@ export default function TeamForm({
   // Form state initialized with existing data or default values
   const formData = {
     name: team?.name || '', // Keep existing team number when editing
-    leaderName: team?.leaderName || '',
+    leaderName: team?.leader_name || team?.leaderName || '',
     college: team?.college || '',
-    themePreference: team?.themePreference || '',
-    experienceLevel: team?.experienceLevel || '',
-    seekingMembers: team?.seekingMembers !== undefined ? team.seekingMembers : false,
-    slotsNeeded: team?.slotsNeeded || 0,
-    leaderId: team?.leaderId || ''
+    themePreference: team?.theme_preference || team?.themePreference || '',
+    experienceLevel: team?.experience_level || team?.experienceLevel || '',
+    seekingMembers: team?.seeking_members !== undefined ? team.seeking_members : (team?.seekingMembers !== undefined ? team.seekingMembers : false),
+    slotsNeeded: team?.slots_needed || team?.slotsNeeded || 0,
+    leaderId: team?.leader_id || team?.leaderId || ''
   };
   
   // Handle checkbox changes for new member selection
@@ -49,55 +50,74 @@ export default function TeamForm({
   
   // Apply search and filters to the available participants
   const filteredParticipants = useMemo(() => {
-    console.log("Available participant count:", participants.length);
-    console.log("Filtering participants with search:", memberSearchTerm);
+    console.log("Filtering participants for team matching - total participants:", participants.length);
     
-    // Start with all participants instead of filtering first
+    // Get teams that are seeking members
+    const teamsSeekingIds = new Set(
+      teams.filter(t => t.seeking_members).map(t => t.id)
+    );
+    
+    console.log("Teams seeking members:", teamsSeekingIds.size);
+    
+    // ONLY show SEEKERS - people actively looking for teams
     return participants.filter(participant => {
-      // Log participant status for debugging
-      console.log(`Filtering ${participant.name}: teamId=${participant.teamId}, seekingTeam=${participant.seekingTeam}, isTeamLead=${participant.isTeamLead}, isTeamMember=${participant.isTeamMember}`);
+      // Special handling for when editing a team - don't show current members
+      if (team && team.members?.includes(participant.id)) {
+        return false;
+      }
       
-      // Search by name or email
+      // Skip spectators
+      if (participant.is_spectator) {
+        return false;
+      }
+      
+      // SEEKER CHECK: Must be one of these:
+      // 1. Individual seeking a team (no team assigned, marked as seeking)
+      const isIndividualSeeker = 
+        participant.seeking_team === true && 
+        !participant.team_id && 
+        !participant.is_team_lead && 
+        !participant.is_team_member;
+      
+      // 2. Team member on a team that is still seeking additional members
+      const isOnSeekingTeam = 
+        participant.team_id && 
+        teamsSeekingIds.has(participant.team_id);
+      
+      const isSeeker = isIndividualSeeker || isOnSeekingTeam;
+      
+      if (!isSeeker) {
+        return false; // NOT a seeker - don't show
+      }
+      
+      // Now apply search filters to seekers only
       const matchesSearch = memberSearchTerm === '' || 
-        (participant.name?.toLowerCase() || '').includes(memberSearchTerm.toLowerCase()) || 
+        (participant.full_name?.toLowerCase() || '').includes(memberSearchTerm.toLowerCase()) || 
         (participant.email?.toLowerCase() || '').includes(memberSearchTerm.toLowerCase()) ||
-        (participant.college?.toLowerCase() || '').includes(memberSearchTerm.toLowerCase());
+        (participant.school?.toLowerCase() || '').includes(memberSearchTerm.toLowerCase());
       
       if (!matchesSearch) return false;
       
       // Filter by theme preference
       const matchesTheme = memberThemeFilter === '' || 
-        (participant.themePreference || '').includes(memberThemeFilter);
+        (participant.theme_preference || '').includes(memberThemeFilter);
       
       if (!matchesTheme) return false;
       
       // Filter by experience level
       const matchesExperience = memberExperienceFilter === '' || 
-        (participant.experienceLevel || '').includes(memberExperienceFilter);
+        (participant.experience_level || '').includes(memberExperienceFilter);
       
       if (!matchesExperience) return false;
       
-      // Special handling for when editing a team - don't show current members
-      if (team && team.members?.includes(participant.id)) {
-        return false; // Don't show current team members in the "Add New" section
-      }
-      
-      // Filter by availability - if enabled, only show truly available participants
+      // If "show only available" is checked, further filter to ONLY individuals (not team members on seeking teams)
       if (showOnlyAvailable) {
-        // When "Show only available" is checked, strictly filter out anyone on a team or a team lead
-        if (participant.teamId || participant.isTeamLead) {
-          return false; // Already on a team or is a team lead
-        }
-      } else {
-        // Even when not explicitly filtering, still don't show team leads as available for adding
-        if (participant.isTeamLead) {
-          return false; // Don't show team leads in the list
-        }
+        return isIndividualSeeker; // Only show individuals without any team
       }
       
-      return true;
+      return true; // Show all seekers (individuals + team members on seeking teams)
     });
-  }, [participants, memberSearchTerm, memberThemeFilter, memberExperienceFilter, showOnlyAvailable, team]);
+  }, [participants, teams, memberSearchTerm, memberThemeFilter, memberExperienceFilter, showOnlyAvailable, team]);
 
   function handleSubmit(e) {
     e.preventDefault();
@@ -131,13 +151,13 @@ export default function TeamForm({
       // For new teams, we'll assign the team number in TeamManagement.jsx
       // For existing teams, keep the current name
       name: team ? team.name : 'TeamTemp', // Temporary placeholder that will be replaced
-      leaderId: leaderId,
-      leaderName: leaderName,
+      leader_id: leaderId,
+      leader_name: leaderName,
       college: form.college.value.trim(),
-      themePreference: form.themePreference.value,
-      experienceLevel: form.experienceLevel.value,
-      seekingMembers: form.seekingMembers.checked,
-      slotsNeeded: parseInt(form.slotsNeeded.value) || 0
+      theme_preference: form.themePreference.value,
+      experience_level: form.experienceLevel.value,
+      seeking_members: form.seekingMembers.checked,
+      slots_needed: parseInt(form.slotsNeeded.value) || 0
     };
     
     // Get all members based on current mode
@@ -415,21 +435,20 @@ export default function TeamForm({
             // When editing: Display theme and experience as non-editable information
             <>
               <div className="mb-3">
-                <label className="form-label">Theme Preference</label>
-                <div className="form-control bg-light">
-                  {formData.themePreference ? (
-                    <span className="badge bg-primary">{
-                      formData.themePreference.includes('AI-Powered') ? 
-                        formData.themePreference.replace('AI-Powered ', '') : 
-                        formData.themePreference
-                    }</span>
-                  ) : (
-                    <em className="text-muted">No theme preference specified</em>
-                  )}
-                  {/* Hidden input to preserve the value */}
-                  <input type="hidden" name="themePreference" value={formData.themePreference || ''} />
-                </div>
-                <small className="text-muted">Original theme selection cannot be changed</small>
+                <label htmlFor="themePreference" className="form-label">Theme Preference</label>
+                <select 
+                  className="form-select" 
+                  id="themePreference" 
+                  name="themePreference"
+                  defaultValue={formData.themePreference}
+                >
+                  <option value="">Not specified</option>
+                  <option value="Applied Biotech Solutions: Practical Tools for Health & Sustainability">Applied Biotech Solutions</option>
+                  <option value="Interactive AI Experiences: Games & Social Innovation">Interactive AI Experiences</option>
+                  <option value="Creative AI Tools: Media, Design & Accessibility">Creative AI Tools</option>
+                  <option value="Ethical AI in Action: Fairness & Societal Impact">Ethical AI in Action</option>
+                </select>
+                <small className="text-muted">You can update the team's theme preference</small>
               </div>
               
               <div className="mb-3">

@@ -9,12 +9,12 @@ export default function ParticipantForm({
 }) {
   // Form state initialized with existing data or default values
   const formData = {
-    name: participant?.name || '',
+    name: participant?.full_name || participant?.name || '',
     email: participant?.email || '',
-    college: participant?.college || '',
-    experienceLevel: participant?.experienceLevel || '',
-    themePreference: participant?.themePreference || '',
-    seekingTeam: participant?.seekingTeam !== undefined ? participant.seekingTeam : true
+    college: participant?.school || participant?.college || '',
+    experienceLevel: participant?.experience_level || participant?.experienceLevel || '',
+    themePreference: participant?.theme_preference || participant?.themePreference || '',
+    seekingTeam: participant?.seeking_team !== undefined ? participant.seeking_team : (participant?.seekingTeam !== undefined ? participant.seekingTeam : true)
   };
 
   function handleSubmit(e) {
@@ -23,14 +23,14 @@ export default function ParticipantForm({
     // Extract form values
     const form = e.target;
     const data = {
-      name: form.name.value.trim(),
+      full_name: form.name.value.trim(),
       email: form.email.value.trim(),
-      college: form.college.value.trim(),
-      experienceLevel: form.experienceLevel.value,
-      themePreference: form.themePreference.value,
-      seekingTeam: true,  // All new participants are seeking by default
-      isTeamLead: false,  // Not a team lead
-      isTeamMember: false // Not a team member
+      school: form.college.value.trim(),
+      experience_level: form.experienceLevel.value,
+      theme_preference: form.themePreference.value,
+      seeking_team: true,  // All new participants are seeking by default
+      is_team_lead: false,  // Not a team lead
+      is_team_member: false // Not a team member
     };
     
     // Pass form data to parent

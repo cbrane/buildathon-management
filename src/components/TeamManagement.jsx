@@ -10,8 +10,10 @@ import {
   addMemberToTeam,
   removeMemberFromTeam,
   changeTeamLead,
-  getCheckins
+  getCheckins,
+  batchAssignParticipantsToTeams
 } from '../utils/storage';
+import { autoMatchAllSeekers } from '../utils/teamMatcher';
 
 // Storage keys (duplicate from storage.js)
 const KEYS = {
@@ -29,6 +31,14 @@ export default function TeamManagement({ onTeamsChange, onParticipantsChange, in
   const [searchTerm, setSearchTerm] = useState('');
   const [filterStatus, setFilterStatus] = useState('all');
   const [isLoading, setIsLoading] = useState(true);
+  
+  // Helper function to clean up theme display
+  function cleanThemeName(theme) {
+    if (!theme) return 'Not specified';
+    // Extract just the main theme name (before the colon) and remove extra whitespace
+    const themeName = theme.split(':')[0].trim();
+    return themeName || theme.trim();
+  }
 
   useEffect(() => {
     loadData();
@@ -173,6 +183,80 @@ export default function TeamManagement({ onTeamsChange, onParticipantsChange, in
     }
   }
 
+  async function handleAutoMatchSeekers() {
+    if (!window.confirm('Auto-match all seekers to teams based on theme, skill level, and school diversity?\n\nThis will assign seekers to the best-matching teams.')) {
+      return;
+    }
+
+    try {
+      setIsLoading(true);
+      
+      // Get all seekers (individuals + team members on seeking teams)
+      const teamsSeekingIds = new Set(
+        teams.filter(t => t.seeking_members).map(t => t.id)
+      );
+      
+      const seekers = participants.filter(p => {
+        if (p.is_spectator) return false;
+        
+        const isIndividualSeeker = 
+          p.seeking_team === true && 
+          !p.team_id && 
+          !p.is_team_lead && 
+          !p.is_team_member;
+        
+        const isOnSeekingTeam = 
+          p.team_id && 
+          teamsSeekingIds.has(p.team_id);
+        
+        return isIndividualSeeker || isOnSeekingTeam;
+      });
+      
+      if (seekers.length === 0) {
+        alert('No seekers found to match!');
+        return;
+      }
+      
+      console.log(`🔍 Found ${seekers.length} seekers to match`);
+      
+      // Run matching algorithm
+      const matches = autoMatchAllSeekers(seekers, teams, participants);
+      const successfulMatches = matches.filter(m => m.team !== null);
+      
+      if (successfulMatches.length === 0) {
+        alert('No suitable team matches found. All teams may be full.');
+        return;
+      }
+      
+      // Prepare assignments for batch update
+      const assignments = successfulMatches.map(m => ({
+        seekerId: m.seeker.id,
+        teamId: m.team.teamId
+      }));
+      
+      // Execute batch assignment
+      const result = await batchAssignParticipantsToTeams(assignments);
+      
+      // Show results
+      const message = `✅ Auto-Match Complete!\n\n` +
+        `Matched: ${result.successful.length} seekers\n` +
+        `Failed: ${result.failed.length}\n` +
+        `Unmatched: ${matches.length - successfulMatches.length} (no suitable teams)\n\n` +
+        `Teams will update automatically via realtime sync.`;
+      
+      alert(message);
+      
+      // Reload data to show updates (though realtime should handle it)
+      await loadData();
+      
+    } catch (error) {
+      console.error('Error in auto-match:', error);
+      alert('Failed to auto-match seekers. Please try again.');
+    } finally {
+      setIsLoading(false);
+    }
+  }
+
   async function handleAddTeam(formData) {
     try {
       // Validate team lead selection
@@ -268,13 +352,17 @@ export default function TeamManagement({ onTeamsChange, onParticipantsChange, in
       // 3. New members that were checked
       
       // Calculate members to remove (in current members but not in new members)
+      // Filter out undefined/null values to prevent UUID errors
       const membersToRemove = currentMembers.filter(id => 
+        id && // Must be defined and not null
         id !== teamLeadId && // Never remove team lead
         !members.includes(id) // Not in the new members list
       );
       
       // Calculate members to add (in new members but not in current members)
+      // Filter out undefined/null values to prevent UUID errors
       const membersToAdd = members.filter(id => 
+        id && // Must be defined and not null
         !currentMembers.includes(id) // Not already in the team
       );
       
@@ -283,6 +371,11 @@ export default function TeamManagement({ onTeamsChange, onParticipantsChange, in
       
       // First remove members
       for (const memberId of membersToRemove) {
+        // Skip if memberId is undefined/null
+        if (!memberId) {
+          console.warn('Skipping undefined/null member removal');
+          continue;
+        }
         try {
           console.log(`Removing member ${memberId} from team ${editingTeam.id}`);
           await removeMemberFromTeam(editingTeam.id, memberId);
@@ -294,6 +387,11 @@ export default function TeamManagement({ onTeamsChange, onParticipantsChange, in
       
       // Then add new members
       for (const memberId of membersToAdd) {
+        // Skip if memberId is undefined/null
+        if (!memberId) {
+          console.warn('Skipping undefined/null member addition');
+          continue;
+        }
         try {
           console.log(`Adding member ${memberId} to team ${editingTeam.id}`);
           await addMemberToTeam(editingTeam.id, memberId);
@@ -404,21 +502,32 @@ export default function TeamManagement({ onTeamsChange, onParticipantsChange, in
     <div>
       <div className="d-flex justify-content-between align-items-center mb-3">
         <h3>Teams Management</h3>
-        <button 
-          className="btn btn-primary" 
-          onClick={() => {
-            setEditingTeam(null);
-            const willShowForm = !showForm;
-            setShowForm(willShowForm);
-            
-            // If opening the form, scroll to it
-            if (willShowForm) {
-              scrollToForm();
-            }
-          }}
-        >
-          {showForm ? 'Cancel' : 'Add New Team'}
-        </button>
+        <div className="d-flex gap-2">
+          <button 
+            className="btn btn-primary" 
+            onClick={() => {
+              setEditingTeam(null);
+              const willShowForm = !showForm;
+              setShowForm(willShowForm);
+              
+              // If opening the form, scroll to it
+              if (willShowForm) {
+                scrollToForm();
+              }
+            }}
+          >
+            {showForm ? 'Cancel' : 'Add New Team'}
+          </button>
+          
+          <button 
+            className="btn btn-success"
+            onClick={handleAutoMatchSeekers}
+            disabled={isLoading}
+            title="Automatically match all seekers to best-fitting teams based on theme, skill level, and school diversity"
+          >
+            🎯 Auto-Match All Seekers
+          </button>
+        </div>
       </div>
       
       {showForm && (
@@ -426,6 +535,7 @@ export default function TeamManagement({ onTeamsChange, onParticipantsChange, in
           <TeamForm 
             team={editingTeam}
             participants={participants}
+            teams={teams}
             onSubmit={editingTeam ? handleUpdateTeam : handleAddTeam}
             onCancel={handleCancel}
             title={editingTeam ? 'Edit Team' : 'Add New Team'}
@@ -527,7 +637,7 @@ export default function TeamManagement({ onTeamsChange, onParticipantsChange, in
                         <strong>College:</strong> {team.college || 'Not specified'}
                       </div>
                       <div className="mb-3">
-                        <strong>Theme:</strong> {team.themePreference || 'Not specified'}
+                        <strong>Theme:</strong> {cleanThemeName(team.theme_preference)}
                       </div>
                       <div className="mb-3">
                         <strong>Experience:</strong> {team.experienceLevel || 'Not specified'}
